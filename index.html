@@ -227,7 +227,11 @@
             Entrá con tu equipo y tu nombre completo para responder en vivo.
           </p>
 
-          <form id="captainLoginForm" class="registration-form" autocomplete="off">
+          <form
+            id="captainLoginForm"
+            class="registration-form"
+            autocomplete="off"
+          >
             <label for="captainTeamSelect">Equipo</label>
             <select id="captainTeamSelect" name="equipo" required>
               <option value="1">Equipo 1</option>
@@ -369,41 +373,24 @@
             <span id="adminGameStatus" class="status-chip">ESPERA</span>
           </div>
 
-          <div class="question-picker">
-            <div class="field-group">
-              <label for="questionCategorySelect">Categoría</label>
-              <select id="questionCategorySelect">
-                <option value="">Todas las categorías</option>
-              </select>
-            </div>
-
-            <div class="field-group">
-              <label for="questionSearchInput">Buscar pregunta</label>
-              <input
-                id="questionSearchInput"
-                type="search"
-                placeholder="ID, categoría o texto de pregunta"
-              />
-            </div>
-
-            <div class="field-group">
-              <label for="questionSelect">Pregunta</label>
-              <select id="questionSelect"></select>
-            </div>
-          </div>
-
-          <article id="questionPreview" class="question-preview">
-            Seleccioná una pregunta activa.
-          </article>
+          <p id="questionBankStatus" class="muted" role="status">
+            Preguntas al azar, sin repetir. Lanzá la siguiente cuando quieras continuar.
+          </p>
 
           <div class="control-actions">
-            <button id="launchQuestionBtn" class="button button-primary" type="button">
+            <button
+              id="launchQuestionBtn"
+              disabled
+              class="button button-primary"
+              type="button"
+            >
               Lanzar pregunta
             </button>
-            <button id="nextQuestionBtn" class="button button-secondary" type="button" disabled>
-              Siguiente pregunta
-            </button>
-            <button id="finishGameBtn" class="button button-danger" type="button">
+            <button
+              id="finishGameBtn"
+              class="button button-danger"
+              type="button"
+            >
               Finalizar trivia
             </button>
             <button id="resetGameBtn" class="button button-ghost" type="button">
@@ -413,7 +400,7 @@
 
           <div id="adminTimer" class="admin-timer hidden">
             <span class="admin-timer-label">TIEMPO RESTANTE</span>
-            <strong id="adminTimerValue">20</strong>
+            <strong id="adminTimerValue">0</strong>
             <small>segundos</small>
           </div>
 
@@ -428,19 +415,19 @@
     </main>
 
     <footer class="footer">
-<span>
-  Trivia Gym Sur conectada con Google Sheets
-  <br />
-  Desarrollado por:
-  <a
-    href="https://ehenquin.github.io/LinkTreePro/"
-    target="_blank"
-    rel="noopener noreferrer"
-    class="footer-author"
-  >
-    Dr. Eduardo R. Henquín
-  </a>
-</span>
+      <span>
+        Trivia Gym Sur conectada con Google Sheets
+        <br />
+        Desarrollado por:
+        <a
+          href="https://ehenquin.github.io/LinkTreePro/"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="footer-author"
+        >
+          Dr. Eduardo R. Henquín
+        </a>
+      </span>
     </footer>
 
     <div id="loading" class="loading hidden" role="status" aria-live="polite">
