@@ -17,6 +17,7 @@
     resetParticipants: 25000,
     submitTeamAnswer: 25000,
     launchQuestion: 25000,
+    launchRandomQuestion: 25000,
     closeCurrentQuestion: 25000,
     revealCurrentAnswer: 25000,
     finishGame: 25000,
@@ -54,7 +55,9 @@
     questionBank: [],
     filteredQuestions: [],
     usedQuestions: new Set(),
-    adminChoosingNext: false,
+    adminGameState: null,
+    adminActionBusy: false,
+    adminActionEpoch: 0,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -89,14 +92,7 @@
     $("resetBtn").addEventListener("click", resetParticipants);
     $("teamsGrid").addEventListener("click", handleTeamAction);
 
-    $("questionCategorySelect").addEventListener(
-      "change",
-      updateQuestionSelect,
-    );
-    $("questionSearchInput").addEventListener("input", updateQuestionSelect);
-    $("questionSelect").addEventListener("change", renderQuestionPreview);
-    $("launchQuestionBtn").addEventListener("click", launchSelectedQuestion);
-    $("nextQuestionBtn").addEventListener("click", focusNextQuestion);
+    $("launchQuestionBtn").addEventListener("click", launchRandomQuestion);
     $("finishGameBtn").addEventListener("click", finishGame);
     $("resetGameBtn").addEventListener("click", resetGame);
 
@@ -108,6 +104,7 @@
     });
 
     restoreCaptainSession();
+    initNavigation();
     loadInitialData();
   }
 
@@ -201,6 +198,7 @@
       if (!response?.ok)
         throw new Error(response?.message || "No se pudo registrar.");
       $("assignedName").textContent = response.participante.nombreCompleto;
+      $("assignedName").dataset.loaded = "true";
       $("teamBadge").textContent = `EQUIPO ${response.equipo.numero}`;
       $("teamColorName").textContent = response.equipo.colorNombre;
       $("publicTotal").textContent = Number(response.total || 0);
@@ -268,13 +266,9 @@
       showView("captainLoginView");
       return;
     }
-    state.selectedAnswer = "";
-    state.optimisticAnswer = "";
-    state.optimisticStatus = "";
-    state.submittingAnswer = false;
-    renderCaptainShell();
-    showView("captainGameView");
-    pollCaptainGameState(true);
+    const mode = state.currentView === "captainLoginView" ? "replace" : "push";
+    showView("captainGameView", mode);
+    resumeView();
   }
 
   async function logoutCaptain() {
@@ -365,6 +359,7 @@
     if (document.visibilityState !== "visible") return false;
     if (state.captainPollingBusy) return false;
 
+    const sessionToken = state.captainSession.token;
     state.captainPollingBusy = true;
     const t0 = performance.now();
 
@@ -376,7 +371,15 @@
         state.lastCaptainAnswerVersion,
       );
 
+      if (state.captainSession?.token !== sessionToken) return false;
       if (!response?.ok) {
+        if (normalizeSearch(response?.message).includes("sesion de capitan vencida")) {
+          state.captainSession = null;
+          state.captainGameState = null;
+          stopCaptainClock();
+          // El token almacenado sólo se borra al confirmar Salir del equipo.
+          if (state.currentView === "captainGameView") showView("captainLoginView", "replace");
+        }
         throw new Error(response?.message || "No se pudo actualizar.");
       }
 
@@ -413,14 +416,6 @@
     } catch (error) {
       if (immediate) {
         showToast(error.message || "Sesion de capitan vencida.", true);
-      }
-      if (
-        String(error.message || "")
-          .toLowerCase()
-          .includes("sesion")
-      ) {
-        state.captainSession = null;
-        localStorage.removeItem(CAPTAIN_SESSION_KEY);
       }
       setConnection("error", "Sin conexion");
       console.error(error);
@@ -534,7 +529,7 @@
     if (game.estado === "RESPUESTAS_CERRADAS") {
       content.innerHTML = `
         <h2>Tiempo terminado</h2>
-        <p class="hero-copy">Esperando que el organizador muestre la respuesta correcta...</p>
+        <p class="hero-copy">Procesando respuestas y actualizando el ranking...</p>
       `;
       return;
     }
@@ -642,6 +637,7 @@
     const correctText = q[`opcion${correct}`] || "";
     const isCorrect = game.correctaEquipo === true;
     return `
+      <h2 class="live-question">${escapeHtml(q.pregunta)}</h2>
       <div class="result-banner ${isCorrect ? "success" : "danger"}">
         <span>Respuesta correcta: ${escapeHtml(correct)}</span>
         <strong>${escapeHtml(correctText)}</strong>
@@ -655,6 +651,7 @@
         }
       </p>
       <p class="explanation">${escapeHtml(q.explicacion || "")}</p>
+      ${renderRanking(game.ranking || [])}
     `;
   }
 
@@ -783,30 +780,9 @@
   function openAdmin() {
     showView("adminView");
     stopAdminTimers();
-    loadQuestionBankOnce();
+    updateLaunchButton();
     loadAdminData(true);
     pollAdminGameState(true);
-  }
-
-  async function loadQuestionBankOnce() {
-    if (state.questionBank.length) {
-      updateQuestionFilters();
-      updateQuestionSelect(true);
-      return;
-    }
-    try {
-      const response = await callApi("getQuestionBank", state.adminPin);
-      if (!response?.ok)
-        throw new Error(
-          response?.message || "No se pudieron cargar preguntas.",
-        );
-      state.questionBank = response.preguntas || [];
-      updateQuestionFilters();
-      updateQuestionSelect();
-    } catch (error) {
-      showToast(error.message || "No se pudo cargar el banco.", true);
-      console.error(error);
-    }
   }
 
   async function loadAdminData(showOverlay = false) {
@@ -877,7 +853,8 @@
   async function pollAdminGameState(showErrors) {
     if (!state.adminAuthenticated || document.visibilityState !== "visible")
       return;
-    if (state.adminPollingBusy) return;
+    if (state.adminPollingBusy || state.adminActionBusy) return;
+    const actionEpoch = state.adminActionEpoch;
     state.adminPollingBusy = true;
     const t0 = performance.now();
     try {
@@ -889,6 +866,7 @@
       );
       if (!response?.ok)
         throw new Error(response?.message || "No se pudo leer el estado.");
+      if (actionEpoch !== state.adminActionEpoch) return;
       detectParticipantsChange(response);
       if (!response.changed) {
         state.lastAdminVersion = Number(
@@ -905,7 +883,7 @@
         state.serverOffsetMs = Number(response.serverNowMs) - Date.now();
       state.usedQuestions = new Set(response.preguntasUsadas || []);
       renderAdminGameState(response);
-      updateQuestionSelect(true);
+
       setConnection("online", "Conectado");
       perfLog("admin poll", t0);
     } catch (error) {
@@ -936,205 +914,25 @@
     return 1500;
   }
 
-  function updateQuestionFilters() {
-    const categories = new Map();
-    state.questionBank.forEach((q) => {
-      if (q.categoria)
-        categories.set(String(q.categoria), q.categoriaNombre || q.categoria);
-    });
-    $("questionCategorySelect").innerHTML =
-      '<option value="">Todas las categorías</option>' +
-      Array.from(categories)
-        .sort(
-          (a, b) =>
-            Number(a[0]) - Number(b[0]) ||
-            String(a[1]).localeCompare(String(b[1])),
-        )
-        .map(([id, name]) => {
-          const label = `${id}) ${name}`;
-          return `<option value="${escapeAttribute(id)}">${escapeHtml(label)}</option>`;
-        })
-        .join("");
+  async function launchRandomQuestion() {
+    const game = state.adminGameState;
+    if (state.adminActionBusy || !game?.launchToken ||
+        !["ESPERA", "RESULTADO"].includes(game.estado) || game.preguntasDisponibles === 0) return;
+    await runAdminGameAction("launchRandomQuestion", game.launchToken, "Pregunta lanzada.", "Lanzando...");
   }
 
-  function updateQuestionSelect(keepSelection = false) {
-    const selected = keepSelection ? $("questionSelect").value : "";
-    const category = $("questionCategorySelect").value;
-    const query = normalizeSearch($("questionSearchInput").value);
-    state.filteredQuestions = state.questionBank.filter((q) => {
-      const matchesCategory = !category || String(q.categoria) === category;
-      const haystack = normalizeSearch(`${q.idPregunta} ${q.pregunta}`);
-      return matchesCategory && (!query || haystack.includes(query));
-    });
-    $("questionSelect").innerHTML = state.filteredQuestions
-      .map((q) => {
-        const used = state.usedQuestions.has(q.idPregunta) ? " ✓" : "";
-        return `<option value="${escapeAttribute(q.idPregunta)}">${escapeHtml(q.idPregunta)}${used}</option>`;
-      })
-      .join("");
-    if (
-      selected &&
-      state.filteredQuestions.some((q) => q.idPregunta === selected)
-    ) {
-      $("questionSelect").value = selected;
-    } else if (state.filteredQuestions.length) {
-      $("questionSelect").value = state.filteredQuestions[0].idPregunta;
-    }
-    renderQuestionPreview();
-  }
-
-  function renderQuestionPreview() {
-    const q = selectedQuestion();
-    if (!q) {
-      $("questionPreview").textContent = "Seleccioná una pregunta activa.";
-      return;
-    }
-    $("questionPreview").innerHTML = `
-      <div class="question-id">${escapeHtml(q.idPregunta)} · ${escapeHtml(q.categoriaNombre || q.categoria)}</div>
-      <h3>${escapeHtml(q.pregunta)}</h3>
-      <ol class="preview-options">
-        <li><strong>A</strong> ${escapeHtml(q.opcionA)}</li>
-        <li><strong>B</strong> ${escapeHtml(q.opcionB)}</li>
-        <li><strong>C</strong> ${escapeHtml(q.opcionC)}</li>
-        <li><strong>D</strong> ${escapeHtml(q.opcionD)}</li>
-      </ol>
-      <p>${Number(q.puntaje || 1)} punto(s) · ${Number(q.tiempoSegundos || 20)} segundos</p>
-    `;
-  }
-
-  function selectedQuestion() {
-    const id = $("questionSelect").value;
-    return state.questionBank.find((q) => q.idPregunta === id) || null;
-  }
-
-  async function launchSelectedQuestion() {
-    state.adminChoosingNext = false;
-    const q = selectedQuestion();
-    if (!q) {
-      showToast("Seleccioná una pregunta.", true);
-      return;
-    }
-    if (state.usedQuestions.has(q.idPregunta)) {
-      const confirmed = await showAppConfirm({
-        title: "Pregunta ya usada",
-        message:
-          "Esta pregunta ya fue usada en la partida. ¿Querés lanzarla igual?",
-        confirmText: "Lanzar igual",
-        cancelText: "Elegir otra",
-        type: "warning",
-      });
-      if (!confirmed) return;
-    }
-    await runAdminGameAction(
-      "launchQuestion",
-      q.idPregunta,
-      "Pregunta lanzada.",
-      "Lanzando...",
-    );
-  }
-
-  function focusNextQuestionLegacy_() {
-    if ($("nextQuestionBtn").disabled) return;
-    state.adminChoosingNext = true;
-    $("adminGameStatus").textContent = "LISTO";
-    $("adminTimer").classList.add("hidden");
-    $("adminLiveState").innerHTML =
-      '<p class="muted">Seleccioná otra pregunta activa y presioná Lanzar pregunta.</p>';
-    $("answerChips").innerHTML = "";
-    $("questionSelect").focus();
-    $("questionPreview").scrollIntoView({
-      behavior: "smooth",
-      block: "center",
-    });
-    showToast("Elegí otra pregunta y presioná Lanzar pregunta.");
-  }
-
-  function focusNextQuestion() {
-    if ($("nextQuestionBtn").disabled) {
-      return;
-    }
-
-    const currentQuestion = selectedQuestion();
-
-    if (!currentQuestion) {
-      showToast("No hay una pregunta actual seleccionada.", true);
-      return;
-    }
-
-    state.adminChoosingNext = true;
-    $("questionSearchInput").value = "";
-
-    const currentCategory = String(currentQuestion.categoria || "");
-    const sortById = (a, b) =>
-      String(a.idPregunta).localeCompare(String(b.idPregunta), undefined, {
-        numeric: true,
-        sensitivity: "base",
-      });
-
-    const sameCategoryQuestions = state.questionBank
-      .filter((question) => {
-        return (
-          String(question.categoria) === currentCategory &&
-          question.idPregunta !== currentQuestion.idPregunta &&
-          !state.usedQuestions.has(question.idPregunta)
-        );
-      })
-      .sort(sortById);
-
-    let nextQuestion =
-      sameCategoryQuestions.find((question) => {
-        return (
-          String(question.idPregunta).localeCompare(
-            String(currentQuestion.idPregunta),
-            undefined,
-            {
-              numeric: true,
-              sensitivity: "base",
-            },
-          ) > 0
-        );
-      }) ||
-      sameCategoryQuestions[0] ||
-      null;
-
-    if (!nextQuestion) {
-      nextQuestion =
-        state.questionBank
-          .filter((question) => {
-            return (
-              question.idPregunta !== currentQuestion.idPregunta &&
-              !state.usedQuestions.has(question.idPregunta)
-            );
-          })
-          .sort(sortById)[0] || null;
-    }
-
-    if (!nextQuestion) {
-      $("adminGameStatus").textContent = "SIN PREGUNTAS";
-      showToast("No quedan preguntas sin usar.", true);
-      return;
-    }
-
-    $("questionCategorySelect").value = String(nextQuestion.categoria || "");
-    updateQuestionSelect(false);
-    $("questionSelect").value = nextQuestion.idPregunta;
-    renderQuestionPreview();
-
-    $("adminGameStatus").textContent = "LISTO";
-    $("adminTimer").classList.add("hidden");
-    $("adminLiveState").innerHTML = `
-      <div class="live-state-main">
-        <span>Siguiente pregunta preparada</span>
-        <strong>${escapeHtml(nextQuestion.pregunta)}</strong>
-        <small>Presiona Lanzar pregunta.</small>
-      </div>
-    `;
-    $("answerChips").innerHTML = "";
-    $("questionPreview").scrollIntoView({
-      behavior: "smooth",
-      block: "center",
-    });
-    showToast(`${nextQuestion.idPregunta} preparada.`);
+  function updateLaunchButton() {
+    const game = state.adminGameState;
+    const button = $("launchQuestionBtn");
+    button.disabled = state.adminActionBusy || !game?.launchToken ||
+      !["ESPERA", "RESULTADO"].includes(game.estado) || game.preguntasDisponibles === 0;
+    button.textContent = state.adminActionBusy ? "Lanzando..." :
+      ["PREGUNTA", "RESPUESTAS_CERRADAS"].includes(game?.estado) ? "Esperando respuestas..." :
+      game?.preguntasDisponibles === 0 ? "No quedan preguntas" : "Lanzar pregunta";
+    button.setAttribute("aria-busy", String(state.adminActionBusy));
+    $("questionBankStatus").textContent = game?.preguntasDisponibles === 0
+      ? "Se agotó el banco de preguntas. Podés finalizar la trivia conservando el ranking."
+      : "Preguntas al azar, sin repetir. Lanzá la siguiente cuando quieras continuar.";
   }
 
   async function finishGame() {
@@ -1181,7 +979,10 @@
   }
 
   async function runAdminGameAction(action, arg, successMessage, pendingText) {
-    state.adminChoosingNext = false;
+    if (state.adminActionBusy) return;
+    state.adminActionBusy = true;
+    state.adminActionEpoch++;
+    updateLaunchButton();
     const button = document.activeElement?.matches?.("button")
       ? document.activeElement
       : null;
@@ -1197,7 +998,7 @@
           : await callApi(action, state.adminPin, arg);
       if (!response?.ok)
         throw new Error(response?.message || "No se pudo ejecutar la acción.");
-      showToast(successMessage);
+      showToast(response.message || successMessage);
       state.lastAdminVersion = Number(
         response.version || state.lastAdminVersion,
       );
@@ -1205,27 +1006,30 @@
         response.answerVersion ?? state.lastAdminAnswerVersion,
       );
       state.usedQuestions = new Set(response.preguntasUsadas || []);
+      if (response.serverNowMs) state.serverOffsetMs = Number(response.serverNowMs) - Date.now();
       renderAdminGameState(response);
-      updateQuestionSelect(true);
+
     } catch (error) {
       showToast(error.message || "No se pudo ejecutar la acción.", true);
       console.error(error);
     } finally {
+      state.adminActionBusy = false;
       if (button) {
         button.disabled = false;
         button.textContent = previousText;
       }
+      updateLaunchButton();
+      // Sólo reconciliamos mediante lectura; nunca reintentamos escrituras.
+      state.lastAdminVersion = -1;
+      state.lastAdminAnswerVersion = -1;
+      scheduleAdminPoll();
     }
   }
 
   function renderAdminGameState(game) {
-    if (state.adminChoosingNext && game.estado === "RESULTADO") {
-      $("nextQuestionBtn").disabled = false;
-      $("adminRanking").innerHTML = renderRanking(game.ranking || []);
-      return;
-    }
+    state.adminGameState = game;
+    updateLaunchButton();
     $("adminGameStatus").textContent = game.estado || "ESPERA";
-    $("nextQuestionBtn").disabled = game.estado !== "RESULTADO";
     const q = game.pregunta;
     updateAdminTimer(game);
     if (!q) {
@@ -1247,7 +1051,7 @@
           <small>Respondieron ${Number(game.cantidadRespondida || 0)} de ${Number(game.cantidadTotalEquiposActivos || 0)} equipos</small>
         </div>
         ${
-          q.respuestaCorrecta
+          ["RESULTADO", "FINALIZADA"].includes(game.estado) && q.respuestaCorrecta
             ? `<div class="correct-answer">Respuesta correcta: <strong>${escapeHtml(q.respuestaCorrecta)}</strong> · ${escapeHtml(q[`opcion${q.respuestaCorrecta}`] || "")}<p>${escapeHtml(q.explicacion || "")}</p></div>`
             : ""
         }
@@ -1297,9 +1101,13 @@
           : closed
             ? "missed"
             : "pending";
-        const label = team.respondio
+        let label = team.respondio
           ? `Equipo ${team.numero} ✓`
           : `Equipo ${team.numero} …`;
+        if (["RESULTADO", "FINALIZADA"].includes(game.estado)) {
+          const points = team.correcta ? Number(game.pregunta?.puntaje ?? 1) : 0;
+          label = `Equipo ${team.numero} · ${team.respondio ? team.respuesta : "Sin respuesta"} · +${points} puntos`;
+        }
         return `<span class="answer-chip ${status}" style="--team-color:${escapeAttribute(team.color)}">${escapeHtml(label)}</span>`;
       })
       .join("");
@@ -1471,7 +1279,93 @@
     focusLater("nameInput");
   }
 
-  function showView(viewId) {
+  const NAV_KEY = "triviaGymSurNavigationV1";
+  const NAV_VIEWS = new Set(["homeView", "registerView", "assignmentView",
+    "captainLoginView", "captainGameView", "adminLoginView", "adminView"]);
+  let navigationReady = false;
+  let navigationIndex = 1;
+  let restoringHistory = false;
+
+  function historyEntry(view, index = navigationIndex) {
+    // Nunca guardar PIN, token, respuestas ni datos del formulario en History.
+    return { [NAV_KEY]: true, view, index };
+  }
+
+  function safeHistoryView(view) {
+    if (!NAV_VIEWS.has(view)) return "homeView";
+    if (view === "adminView" && !state.adminAuthenticated) return "adminLoginView";
+    if (view === "captainGameView" && !state.captainSession?.token) return "captainLoginView";
+    // La asignación sólo vive en memoria; recargar no vuelve a registrar a nadie.
+    if (view === "assignmentView" && !$("assignedName").dataset.loaded) return "homeView";
+    return view;
+  }
+
+  function initNavigation() {
+    const saved = window.history.state;
+    if (saved?.[NAV_KEY] && saved.index >= 1) {
+      navigationIndex = saved.index;
+    } else {
+      window.history.replaceState(historyEntry("homeView", 0), "");
+      window.history.pushState(historyEntry("homeView", 1), "");
+    }
+    navigationReady = true;
+    window.addEventListener("popstate", handlePopState);
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted) resumeView();
+    });
+    const view = state.captainSession?.token ? "captainGameView" : safeHistoryView(saved?.view);
+    // En un ingreso nuevo, conservar Inicio detrás del juego recuperado.
+    showView(view, !saved?.[NAV_KEY] && view === "captainGameView" ? "push" : "replace");
+    resumeView();
+  }
+
+  function handlePopState(event) {
+    const entry = event.state;
+    // No interceptar enlaces externos ni otras aplicaciones.
+    if (!entry?.[NAV_KEY]) return;
+    if (restoringHistory) {
+      restoringHistory = false;
+      navigationIndex = entry.index;
+      return;
+    }
+    if (entry.index === 0 ||
+        (state.currentView === "homeView" && entry.index < navigationIndex)) {
+      // Volver a la misma entrada existente: no pushState en cada pulsación.
+      restoringHistory = true;
+      window.history.go(navigationIndex - entry.index);
+      showToast("Estás en Trivia Gym Sur");
+      return;
+    }
+    navigationIndex = entry.index;
+    if (state.modalResolve) closeAppModal(false);
+    const view = safeHistoryView(entry.view);
+    showView(view, view === entry.view ? "none" : "replace");
+    resumeView();
+  }
+
+  function resumeView() {
+    if (state.currentView === "captainGameView" && state.captainSession?.token) {
+      renderCaptainShell();
+      if (state.captainGameState) renderCaptainGame(state.captainGameState);
+      else $("captainGameContent").textContent = "Sincronizando la trivia...";
+      startCaptainClock();
+      pollCaptainGameState(true);
+    } else if (state.currentView === "adminView" && state.adminAuthenticated) {
+      updateLaunchButton();
+      loadAdminData(false);
+      pollAdminGameState(true);
+    }
+  }
+
+  function showView(viewId, historyMode = "push") {
+    if (navigationReady && historyMode !== "none") {
+      if (historyMode === "replace") {
+        window.history.replaceState(historyEntry(viewId), "");
+      } else if (viewId !== state.currentView) {
+        window.history.pushState(historyEntry(viewId, navigationIndex + 1), "");
+        navigationIndex++;
+      }
+    }
     document.querySelectorAll(".view").forEach((view) => {
       view.classList.toggle("hidden", view.id !== viewId);
     });
