@@ -1279,16 +1279,40 @@
     focusLater("nameInput");
   }
 
-  const NAV_KEY = "triviaGymSurNavigationV1";
+  const NAV_KEY = "triviaGymSurNavigationV2";
   const NAV_VIEWS = new Set(["homeView", "registerView", "assignmentView",
     "captainLoginView", "captainGameView", "adminLoginView", "adminView"]);
   let navigationReady = false;
-  let navigationIndex = 1;
-  let restoringHistory = false;
+  let returningToGuard = null;
+  let gestureSinceTraversal = false;
 
-  function historyEntry(view, index = navigationIndex) {
-    // Nunca guardar PIN, token, respuestas ni datos del formulario en History.
-    return { [NAV_KEY]: true, view, index };
+  function historyEntry(view, guard = null) {
+    // Sólo navegación: nunca guardar credenciales ni respuestas en History.
+    return { [NAV_KEY]: true, view, guard };
+  }
+
+  function protectedView() {
+    return state.currentView === "homeView" ||
+      (state.currentView === "captainGameView" && state.captainSession?.token &&
+       state.captainGameState?.estado !== "FINALIZADA");
+  }
+
+  function armNavigationGuard(event) {
+    // Chrome puede saltar entradas sin activación, también después de Atrás.
+    // Sólo crear el par tras un gesto real; nunca desde popstate.
+    if (!event.isTrusted) return;
+    if (event.type === "keydown" && ["Escape", "Tab", "Alt", "Control", "Meta"].includes(event.key)) return;
+    gestureSinceTraversal = true;
+    ensureNavigationGuard();
+  }
+
+  function ensureNavigationGuard() {
+    if (!gestureSinceTraversal || !navigationReady || !protectedView() || returningToGuard) return;
+    const entry = window.history.state;
+    if (entry?.[NAV_KEY] && entry.view === state.currentView && entry.guard?.role === "top") return;
+    const pair = String(Date.now()) + "-" + Math.random().toString(36).slice(2);
+    window.history.replaceState(historyEntry(state.currentView, { pair, role: "base" }), "");
+    window.history.pushState(historyEntry(state.currentView, { pair, role: "top" }), "");
   }
 
   function safeHistoryView(view) {
@@ -1302,41 +1326,44 @@
 
   function initNavigation() {
     const saved = window.history.state;
-    if (saved?.[NAV_KEY] && saved.index >= 1) {
-      navigationIndex = saved.index;
-    } else {
-      window.history.replaceState(historyEntry("homeView", 0), "");
-      window.history.pushState(historyEntry("homeView", 1), "");
-    }
+    const view = state.captainSession?.token ? "captainGameView" : safeHistoryView(saved?.view);
     navigationReady = true;
     window.addEventListener("popstate", handlePopState);
+    document.addEventListener("pointerup", armNavigationGuard, { capture: true, passive: true });
+    document.addEventListener("keydown", armNavigationGuard, { capture: true });
+    document.addEventListener("click", armNavigationGuard);
     window.addEventListener("pageshow", (event) => {
-      if (event.persisted) resumeView();
+      if (event.persisted) {
+        gestureSinceTraversal = false;
+        restoreCaptainSession();
+        if (state.captainSession?.token) showView("captainGameView", "replace");
+        else showView(safeHistoryView(state.currentView), "replace");
+        resumeView();
+      }
     });
-    const view = state.captainSession?.token ? "captainGameView" : safeHistoryView(saved?.view);
-    // En un ingreso nuevo, conservar Inicio detrás del juego recuperado.
-    showView(view, !saved?.[NAV_KEY] && view === "captainGameView" ? "push" : "replace");
+    // Recargar/reabrir nunca agrega entradas ni crea otra sesión.
+    showView(view, "replace");
     resumeView();
   }
 
   function handlePopState(event) {
+    gestureSinceTraversal = false;
     const entry = event.state;
-    // No interceptar enlaces externos ni otras aplicaciones.
-    if (!entry?.[NAV_KEY]) return;
-    if (restoringHistory) {
-      restoringHistory = false;
-      navigationIndex = entry.index;
+    if (!entry?.[NAV_KEY]) return; // No interceptar destinos externos.
+    if (returningToGuard) {
+      const expected = returningToGuard;
+      returningToGuard = null;
+      if (entry.guard?.pair === expected && entry.guard.role === "top") return;
+    }
+    if (entry.guard?.role === "base" && entry.view === state.currentView && protectedView()) {
+      returningToGuard = entry.guard.pair;
+      // Base y top son adyacentes por construcción. Sin posiciones globales.
+      window.history.forward();
+      showToast(state.currentView === "captainGameView"
+        ? "Seguís en la trivia. Para salir, usá Salir del equipo."
+        : "Estás en Trivia Gym Sur");
       return;
     }
-    if (entry.index === 0 ||
-        (state.currentView === "homeView" && entry.index < navigationIndex)) {
-      // Volver a la misma entrada existente: no pushState en cada pulsación.
-      restoringHistory = true;
-      window.history.go(navigationIndex - entry.index);
-      showToast("Estás en Trivia Gym Sur");
-      return;
-    }
-    navigationIndex = entry.index;
     if (state.modalResolve) closeAppModal(false);
     const view = safeHistoryView(entry.view);
     showView(view, view === entry.view ? "none" : "replace");
@@ -1359,17 +1386,21 @@
 
   function showView(viewId, historyMode = "push") {
     if (navigationReady && historyMode !== "none") {
+      const current = window.history.state;
+      // Conservar el par al recargar la misma vista, no al cambiar de pantalla.
+      const entry = historyEntry(viewId,
+        current?.[NAV_KEY] && current.view === viewId ? current.guard : null);
       if (historyMode === "replace") {
-        window.history.replaceState(historyEntry(viewId), "");
+        window.history.replaceState(entry, "");
       } else if (viewId !== state.currentView) {
-        window.history.pushState(historyEntry(viewId, navigationIndex + 1), "");
-        navigationIndex++;
+        window.history.pushState(historyEntry(viewId), "");
       }
     }
     document.querySelectorAll(".view").forEach((view) => {
       view.classList.toggle("hidden", view.id !== viewId);
     });
     state.currentView = viewId;
+    if (historyMode !== "none") ensureNavigationGuard();
     $("homeBtn").classList.toggle("hidden", viewId === "homeView");
     if (viewId !== "adminView") stopAdminTimers();
     if (viewId !== "captainGameView") {
