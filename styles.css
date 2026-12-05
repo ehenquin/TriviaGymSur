@@ -1706,3 +1706,10 @@ button {
     text-align: center;
   }
 }
+
+/* Control principal del modo semiautomático. */
+#launchQuestionBtn {
+  min-height: 56px;
+  min-width: min(100%, 240px);
+  font-size: 1.05rem;
+}
